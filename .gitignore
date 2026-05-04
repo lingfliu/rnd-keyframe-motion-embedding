@@ -1,0 +1,14 @@
+.vscode/
+runs/
+loaded/
+__pycache__/
+*.aux
+*.bbl
+*.blg
+*.aux
+*.log
+*.out
+*.fdb_latexmk
+*.fls
+.DS_Store
+
