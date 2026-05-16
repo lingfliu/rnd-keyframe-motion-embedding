@@ -4,9 +4,10 @@ import argparse
 import json
 from pathlib import Path
 
+import numpy as np
 import torch
 
-from data_utils import MotionSplitDataset, load_split_npz
+from data_utils import extract_temporal_window, load_split_npz, normalize_window
 from model import STGT
 from visualization import save_sequence_comparison_png
 
@@ -17,8 +18,26 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--checkpoint", type=str, required=True)
     p.add_argument("--split", type=str, default="val", choices=["train", "val", "test"])
     p.add_argument("--seq-len", type=int, default=96)
+    p.add_argument(
+        "--crop-mode",
+        type=str,
+        default="center",
+        choices=["center", "first"],
+        help="How to choose a window when clip length > seq_len (native sampling, no interpolation).",
+    )
+    p.add_argument(
+        "--window-start",
+        type=int,
+        default=None,
+        help="If set, temporal start index for the window (clamped). Overrides --crop-mode.",
+    )
     p.add_argument("--index", type=int, default=0, help="Sample index within split.")
     p.add_argument("--device", type=str, default="auto", choices=["auto", "cpu", "cuda", "mps"])
+    p.add_argument(
+        "--raw-angle-window-norm",
+        action="store_true",
+        help="Enable per-window z-score even for raw_angles. Default keeps raw_angles unnormalized.",
+    )
     p.add_argument("--output", type=str, default="runs/infer_visualization.png")
     p.add_argument("--metrics-output", type=str, default="runs/infer_metrics.json")
     return p.parse_args()
@@ -42,6 +61,16 @@ def resolve_device(device_arg: str) -> torch.device:
     return torch.device("cpu")
 
 
+def detect_pose_representation(data_root: Path, split: str) -> str:
+    split_path = data_root / f"{split}.npz"
+    data = np.load(split_path, allow_pickle=True)
+    if "pose_representation" in data.files:
+        rep_arr = data["pose_representation"]
+        if rep_arr.size > 0:
+            return str(rep_arr.reshape(-1)[0])
+    return "xyz"
+
+
 def main() -> None:
     args = parse_args()
     device = resolve_device(args.device)
@@ -50,16 +79,28 @@ def main() -> None:
     ckpt = torch.load(ckpt_path, map_location=device)
     cfg = ckpt.get("config", {})
 
-    poses, labels = load_split_npz(args.data_root, args.split)
+    data_root = Path(args.data_root).expanduser().resolve()
+    rep = detect_pose_representation(data_root, args.split)
+    poses, labels = load_split_npz(data_root, args.split)
     if len(labels) == 0:
         raise RuntimeError(f"Split '{args.split}' is empty in {args.data_root}.")
 
     idx = max(0, min(args.index, len(labels) - 1))
-    dataset = MotionSplitDataset(poses, labels, seq_len=args.seq_len)
-    x, y = dataset[idx]
-    x = x.unsqueeze(0).to(device)  # [1, T, J, C]
-
-    num_joints = int(poses[0].shape[1])
+    pose = np.asarray(poses[idx], dtype=np.float32)
+    chunk, used_start = extract_temporal_window(
+        pose,
+        args.seq_len,
+        start=args.window_start,
+        crop_mode=args.crop_mode,
+    )
+    normalize_input = not (rep == "raw_angles" and not args.raw_angle_window_norm)
+    if normalize_input:
+        x_np = normalize_window(chunk)
+    else:
+        x_np = chunk
+    x = torch.from_numpy(x_np).unsqueeze(0).to(device)
+    y = int(labels[idx])
+    num_joints = int(chunk.shape[1])
     num_classes = int(ckpt["model"]["classifier.bias"].shape[0])
     model = STGT(
         num_joints=num_joints,
@@ -83,24 +124,31 @@ def main() -> None:
         pred_class = int(logits.argmax(dim=1).item())
         mpjpe = float(aux["mpjpe"].detach().item())
         rec_loss = float(aux["rec_loss"].detach().item())
-        dyn_loss = float(aux["dyn_loss"].detach().item())
+        kcount = float(aux["keyframe_count_loss"].detach().item())
+        mkin = float(aux["motion_kinematic_loss"].detach().item())
 
     output_path = Path(args.output).expanduser().resolve()
     save_sequence_comparison_png(
         original=recon["x_input"][0].detach().cpu().numpy(),
         reconstructed=recon["x_recon"][0].detach().cpu().numpy(),
         output_path=output_path,
-        title=f"{args.split} idx={idx} label={int(y.item())} pred={pred_class}",
+        title=f"{args.split} idx={idx} label={y} pred={pred_class}",
     )
 
     metrics = {
         "split": args.split,
         "index": idx,
-        "label": int(y.item()),
+        "label": y,
+        "window_start": used_start,
+        "seq_len": args.seq_len,
+        "crop_mode": args.crop_mode,
+        "pose_representation": rep,
+        "window_normalized": bool(normalize_input),
         "pred_class": pred_class,
         "mpjpe": mpjpe,
         "rec_loss": rec_loss,
-        "dyn_loss": dyn_loss,
+        "keyframe_count_loss": kcount,
+        "motion_kinematic_loss": mkin,
         "checkpoint": str(ckpt_path),
         "visualization_png": str(output_path),
     }

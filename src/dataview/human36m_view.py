@@ -10,16 +10,19 @@ from data_utils import load_split_npz
 from dataview.base_view import BaseView
 
 
-# Skeleton chains aligned with the provided reference figure:
-# 10 head, 9 neck, 8 thorax, 7 spine, 0 hip,
-# 11/12/13 left shoulder-elbow-wrist, 14/15/16 right shoulder-elbow-wrist,
-# 4/5/6 left hip-knee-foot, 1/2/3 right hip-knee-foot.
+# Human3.6M 17-joint **compact** indices (edges below follow this order).
+# Each joint's Human3.6M **full 32-array** index is in parentheses (dataset keypoint id).
+# Table: https://www.stubbornhuang.com/529/ — gather order matches data_utils.H36M_32_TO_17_INDICES.
+#
+# 0 hip(0), 1 rhip(1), 2 rknee(2), 3 rfoot(3), 4 lhip(6), 5 lknee(7), 6 lfoot(8),
+# 7 spine(12), 8 thorax(13), 9 neck(14), 10 head(15),
+# 11 lshoulder(17), 12 lelbow(18), 13 lwrist(19), 14 rshoulder(25), 15 relbow(26), 16 rwrist(27)
 H36M_CHAIN_EDGES = {
     # 脊柱链
     "spine": [(0, 7), (7, 8), (8, 9), (9, 10)],
-    # 左臂链: 胸部(8) -> 左肩(10) -> 左肘(11) -> 左腕(12)
+    # Left arm: thorax(8) → lshoulder(11) → lelbow(12) → lwrist(13)
     "left_arm": [(8, 11), (11, 12), (12, 13)],
-    # 右臂链: 胸部(8) -> 右肩(13) -> 右肘(14) -> 右腕(15)
+    # Right arm: thorax(8) → rshoulder(14) → relbow(15) → rwrist(16)
     "right_arm": [(8, 14), (14, 15), (15, 16)],
     # 左腿链: 骨盆(0) -> 左髋(4) -> 左膝(5) -> 左踝(6)
     "left_leg": [(0, 4), (4, 5), (5, 6)],
@@ -177,7 +180,8 @@ class Human36mDataView(BaseView):
                 rot[node] = rot[p] @ local_r
                 edge = (p, node)
                 direction = bone_vec[edge] / (np.linalg.norm(bone_vec[edge]) + 1e-8)
-                offset = rot[node] @ (direction * bone_len[edge])
+                # Standard FK recursion: translate by parent orientation, then update local rotation.
+                offset = rot[p] @ (direction * bone_len[edge])
                 pos[node] = pos[p] + offset
 
             xyz[ti] = pos.astype(np.float32)

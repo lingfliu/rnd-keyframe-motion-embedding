@@ -1,0 +1,362 @@
+\documentclass[journal]{IEEEtran}
+
+% IEEE Transactions style template
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{cite}
+\usepackage{amsmath,amssymb,amsfonts}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{siunitx}
+\usepackage{url}
+\usepackage{hyperref}
+\usepackage{tikz}
+\usetikzlibrary{positioning,arrows.meta,shapes.geometric}
+
+\begin{document}
+
+\title{Title of Your IEEE Transactions Paper}
+
+\author{First~A.~Author,~\IEEEmembership{Member,~IEEE,}
+        Second~B.~Author,~\IEEEmembership{Senior Member,~IEEE,}
+        and~Third~C.~Author,~\IEEEmembership{Fellow,~IEEE}%
+\thanks{This work was supported in part by [Funding Agency] under Grant [Grant Number].}
+\thanks{First A. Author and Second B. Author are with the Department of [Department], [University], [City], [Country] (e-mail: author@domain.com).}
+\thanks{Third C. Author is with [Affiliation], [City], [Country] (e-mail: author@domain.com).}
+\thanks{Manuscript received Month DD, YYYY; revised Month DD, YYYY.}}
+
+\markboth{IEEE Transactions on [Journal Name],~Vol.~X, No.~X, Month~YYYY}%
+{Author \MakeLowercase{\textit{et al.}}: IEEE Transactions Paper Template}
+
+\maketitle
+
+\begin{abstract}
+This paper studies key-frame based representation learning for skeleton motion analysis using kinematic state features instead of posture-only features. We formulate key-frame selection as a constrained temporal summarization problem and reconstruct full motion sequences through confidence-weighted aggregation of kinematic key-frame embeddings. The proposed architecture combines a spatial-temporal graph encoder, a temporal Transformer, and a multi-head detector for key-frame center, duration, and confidence estimation. We train the model with a joint objective that balances reconstruction fidelity, detection accuracy, temporal smoothness, collision avoidance, scale preservation, and kinematic consistency. This manuscript provides the complete methodology, network design, and evaluation protocol for reproducible experiments on action understanding benchmarks.
+\end{abstract}
+
+\begin{IEEEkeywords}
+Skeleton motion analysis, kinematic features, key-frame detection, graph neural networks, temporal Transformer, sequence reconstruction
+\end{IEEEkeywords}
+
+\section{Introduction}
+Skeleton-based motion understanding has become an important topic for action recognition, motion quality assessment, and human-robot interaction. In many practical settings, long motion sequences contain redundant frames, which increases computation and can blur discriminative temporal events. Key-frame modeling addresses this issue by retaining only informative snapshots while preserving motion semantics.
+
+Existing approaches often rely on heuristic sampling or loosely constrained attention, which can lead to unstable key-frame assignments and weak reconstruction guarantees. This work focuses on a principled formulation in which key-frame selection, temporal assignment, and sequence reconstruction are trained jointly under explicit constraints.
+
+The main contributions are:
+\begin{enumerate}
+\item A constrained key-frame representation with convex temporal assignment for stable reconstruction in a kinematic feature space.
+\item A hybrid ST-GNN and Transformer architecture that unifies local pose structure and long-range temporal context.
+\item A collision-aware, scale-safe, and kinematically consistent training objective for robust key-frame fusion.
+\item A reproducible training and evaluation protocol including reconstruction, detection, and downstream recognition criteria.
+\end{enumerate}
+
+\section{Related Work}
+Skeleton action models have evolved from recurrent encoders to graph-based architectures that exploit body-joint topology [CITATION: ST-GCN and follow-up methods]. Temporal attention and Transformer models further improve long-range dependency modeling [CITATION: temporal Transformer for motion/action]. Key-frame methods have also been explored for sequence compression and salient-event detection [CITATION: key-frame extraction for human motion]. However, many methods do not explicitly constrain reconstruction weights or jointly optimize key-frame geometry (center and duration). Our formulation emphasizes identifiability and end-to-end trainability in a single objective.
+
+\section{Methodology}
+
+Let a skeleton motion sequence be represented by joint positions:
+\begin{equation}
+\label{eq:position_sequence}
+X=\{x_t\}_{t=1}^{N},\quad x_t\in\mathbb{R}^{J\times 3},
+\end{equation}
+where $N$ is the number of frames and $J$ is the number of joints.
+
+We define kinematic states from finite differences:
+\begin{equation}
+\label{eq:kinematic_state}
+v_t=x_t-x_{t-1},\quad a_t=v_t-v_{t-1},
+\end{equation}
+and per-frame feature
+\begin{equation}
+\label{eq:feature_concat}
+f_t=\left[\phi_x(x_t)\,\|\,\phi_v(v_t)\,\|\,\phi_a(a_t)\right]\in\mathbb{R}^{D},
+\end{equation}
+where $\phi_x,\phi_v,\phi_a$ are learnable projections.
+
+We build the formulation under three explicit assumptions:
+\begin{enumerate}
+\item \textbf{A1 (low-rank motion manifold):} the sequence can be approximated by a small set of latent feature key-frames, with $M \ll N$.
+\item \textbf{A2 (temporal coherence):} adjacent frames change smoothly, so assignment weights vary smoothly over time.
+\item \textbf{A3 (prototype sufficiency):} selected key-frame features span the major motion modes needed for downstream tasks.
+\end{enumerate}
+
+We detect an ordered set of key-frame indices
+\begin{equation}
+\label{eq:key_index_set_v2}
+\mathcal{K} = \{k_m\}_{m=1}^{M}, \quad 1 \le k_1 < \cdots < k_M \le N,
+\end{equation}
+where $M \ll N$. The key-frame assignments satisfy $\alpha_{t,m}\ge0$ and $\sum_{m=1}^{M}\alpha_{t,m}=1$, with:
+\begin{equation}
+\label{eq:alpha_kernel_v2}
+\alpha_{t,m} =
+\frac{\exp\!\left(-\frac{|t-k_m|}{\tau}\right)}
+{\sum_{r=1}^{M}\exp\!\left(-\frac{|t-k_r|}{\tau}\right)},
+\end{equation}
+where $\tau>0$ controls the temporal support.
+
+Instead of directly reconstructing posture features by summation, we reconstruct motion through kinematic integration:
+\begin{equation}
+\label{eq:kinematic_mix}
+\hat{v}_t = \sum_{m=1}^{M}\alpha_{t,m} v_{k_m}, \qquad
+\hat{a}_t = \sum_{m=1}^{M}\alpha_{t,m} a_{k_m},
+\end{equation}
+\begin{equation}
+\label{eq:kinematic_integration}
+\hat{x}_t = x_1 + \sum_{u=2}^{t}\Delta t\,\hat{v}_u, \qquad
+\hat{v}_t = v_1 + \sum_{u=2}^{t}\Delta t\,\hat{a}_u.
+\end{equation}
+Eq.~\ref{eq:kinematic_integration} enforces that motion sequence generation follows physical kinematic accumulation instead of unconstrained posture superposition.
+
+\subsection{Key-frame prediction target}
+
+Each key-frame is parameterized by center, duration, and confidence:
+\begin{equation}
+\label{eq:key_param_v2}
+z_m=(c_m,d_m,s_m), \quad c_m\in[1,N],\ d_m>0,\ s_m\in[0,1].
+\end{equation}
+
+Given $\{z_m\}_{m=1}^{M}$, we define soft temporal assignment using Gaussian windows:
+\begin{equation}
+\label{eq:beta_weight_v2}
+\beta_{t,m}=
+\frac{s_m\exp\!\left(-\frac{(t-c_m)^2}{2d_m^2}\right)}
+{\sum_{r=1}^{M}s_r\exp\!\left(-\frac{(t-c_r)^2}{2d_r^2}\right)},
+\end{equation}
+where $g_m$ is the encoded key-frame feature.
+
+\subsection{Scale-safe key-frame fusion}
+To prevent scale drift, fusion is performed as a posture-centered kinematic transform rather than direct feature accumulation. We first aggregate key-frame motion increments:
+\begin{equation}
+\label{eq:fused_key_feature_v2}
+\tilde{v}_t = \sum_{m=1}^{M}\beta_{t,m} g_m^{(v)}, \qquad
+\tilde{a}_t = \sum_{m=1}^{M}\beta_{t,m} g_m^{(a)},
+\end{equation}
+\begin{equation}
+\label{eq:posture_transform}
+\Delta x_t^{\mathrm{kin}} = \Delta t\,\tilde{v}_t + \frac{1}{2}\Delta t^2\,\tilde{a}_t, \qquad
+\tilde{x}_t = x_t + \Delta x_t^{\mathrm{kin}}.
+\end{equation}
+\begin{equation}
+\label{eq:gating_v2}
+\gamma_t = \sigma\!\left(w_g^\top [x_t \,\|\, \tilde{x}_t] + b_g\right), \quad \gamma_t \in (0,1),
+\end{equation}
+\begin{equation}
+\label{eq:scale_safe_fusion_v2}
+\hat{x}_t = (1-\gamma_t)x_t + \gamma_t\tilde{x}_t.
+\end{equation}
+Finally, we map the fused posture back to kinematic features:
+\begin{equation}
+\label{eq:feature_from_fused_posture}
+\hat{f}_t=\left[\phi_x(\hat{x}_t)\,\|\,\phi_v(\hat{v}_t)\,\|\,\phi_a(\hat{a}_t)\right].
+\end{equation}
+Eq.~\ref{eq:scale_safe_fusion_v2} ensures fusion remains centered on posture geometry, while Eq.~\ref{eq:posture_transform} controls how key-frame kinematics deform posture.
+
+\subsection{Collision-aware key-frame separation}
+To avoid temporal collisions (multiple key-frames collapsing to nearly identical centers), we add a pairwise repulsion penalty:
+\begin{equation}
+\label{eq:collision_loss_v2}
+\mathcal{L}_{\mathrm{col}} =
+\frac{1}{M(M-1)}\sum_{m\ne r}
+s_m s_r \left[\max\!\left(0,\kappa-|c_m-c_r|\right)\right]^2,
+\end{equation}
+where $\kappa>0$ is the minimum desired center distance. This term discourages redundant key-frame proposals before non-maximum suppression.
+
+\subsection{Training objective}
+\begin{equation}
+\label{eq:training_objective_v2}
+\begin{aligned}
+\mathcal{L} =\;& \lambda_{\mathrm{rec}}\mathcal{L}_{\mathrm{rec}}
++ \lambda_{\mathrm{det}}\mathcal{L}_{\mathrm{det}}
++ \lambda_{\mathrm{smooth}}\mathcal{L}_{\mathrm{smooth}} \\
+& + \lambda_{\mathrm{cov}}\mathcal{L}_{\mathrm{cov}}
++ \lambda_{\mathrm{div}}\mathcal{L}_{\mathrm{div}}
++ \lambda_{\mathrm{ent}}\mathcal{L}_{\mathrm{ent}} \\
+& + \lambda_{\mathrm{col}}\mathcal{L}_{\mathrm{col}}
++ \lambda_{\mathrm{scale}}\mathcal{L}_{\mathrm{scale}}
++ \lambda_{\mathrm{dyn}}\mathcal{L}_{\mathrm{dyn}},
+\end{aligned}
+\end{equation}
+where
+\begin{equation}
+\mathcal{L}_{\mathrm{rec}} = \frac{1}{N}\sum_{t=1}^{N}\|x_t-\hat{x}_t\|_2^2,
+\end{equation}
+\begin{equation}
+\mathcal{L}_{\mathrm{det}} = \mathcal{L}_{\mathrm{cls}} + \mathcal{L}_{\mathrm{ctr}} + \mathcal{L}_{\mathrm{dur}},
+\end{equation}
+and
+\begin{equation}
+\mathcal{L}_{\mathrm{smooth}} = \frac{1}{N-1}\sum_{t=1}^{N-1}\|\hat{x}_{t+1}-\hat{x}_t\|_2^2.
+\end{equation}
+
+To prevent collapsed key-frame solutions, we add three regularizers:
+\begin{equation}
+\mathcal{L}_{\mathrm{cov}} =
+\frac{1}{M}\sum_{m=1}^{M}\left[\max\left(0,\rho-\frac{1}{N}\sum_{t=1}^{N}\beta_{t,m}\right)\right]^2,
+\end{equation}
+\begin{equation}
+\mathcal{L}_{\mathrm{div}} =
+\frac{1}{M(M-1)}\sum_{m\ne r}
+\left(\frac{g_m^\top g_r}{\|g_m\|_2\|g_r\|_2}\right)^2,
+\end{equation}
+\begin{equation}
+\mathcal{L}_{\mathrm{ent}} =
+-\frac{1}{N}\sum_{t=1}^{N}\sum_{m=1}^{M}\beta_{t,m}\log(\beta_{t,m}+\epsilon).
+\end{equation}
+\begin{equation}
+\mathcal{L}_{\mathrm{scale}} =
+\frac{1}{N-1}\sum_{t=2}^{N}
+\left(
+\frac{\|\hat{x}_t-\hat{x}_{t-1}\|_2}{\|x_t-x_{t-1}\|_2+\epsilon}-1
+\right)^2.
+\end{equation}
+\begin{equation}
+\mathcal{L}_{\mathrm{dyn}} =
+\frac{1}{N}\sum_{t=1}^{N}
+\left(
+\|\hat{v}_t-v_t\|_2^2
++ \eta\|\hat{a}_t-a_t\|_2^2
+\right),
+\end{equation}
+where $\eta>0$ balances velocity and acceleration consistency.
+
+Here, $\mathcal{L}_{\mathrm{cov}}$ enforces minimum usage of each key-frame (coverage), $\mathcal{L}_{\mathrm{div}}$ discourages redundant prototypes (diversity), and $\mathcal{L}_{\mathrm{ent}}$ controls assignment sharpness to avoid either one-hot collapse or uniform collapse. The new $\mathcal{L}_{\mathrm{col}}$ separates nearby key-frame centers, $\mathcal{L}_{\mathrm{scale}}$ preserves per-frame feature magnitude, and $\mathcal{L}_{\mathrm{dyn}}$ preserves kinematic consistency.
+
+\subsection{Theoretical properties}
+The convex constraints in Eq.~\ref{eq:kinematic_mix} imply that reconstructed kinematic states $(\hat v_t,\hat a_t)$ lie in the convex hull of selected key-frame kinematics. If $\|v_{k_m}\|_2\le B_v$ and $\|a_{k_m}\|_2\le B_a$, then $\|\hat v_t\|_2\le B_v$ and $\|\hat a_t\|_2\le B_a$. Combined with Eq.~\ref{eq:kinematic_integration}, this gives bounded growth of reconstructed posture trajectories and reduces amplification artifacts.
+
+Under A1--A3, minimizing Eq.~\ref{eq:training_objective_v2} yields a constrained approximation problem with nonnegative normalized assignments, temporally coherent trajectories, collision-averse key-frame centers, and non-degenerate prototype usage. In practice, these constraints improve identifiability of kinematic key-frames and stabilize optimization.
+
+\section{Key-frame detection network design}
+
+The network combines graph-based spatial modeling with temporal attention and multi-head key-frame prediction:
+\begin{enumerate}
+\item \textbf{Kinematic tokenization.} Position, velocity, and acceleration streams are projected and concatenated as frame tokens.
+\item \textbf{Spatial encoder (ST-GNN).} A spatial-temporal graph neural network extracts pose dynamics from joint trajectories.
+\item \textbf{Temporal context encoder.} A Transformer encoder models long-range dependencies across all frame tokens.
+\item \textbf{Detection head.} Three parallel heads predict frame-level keyness score, center offset, and duration.
+\item \textbf{Collision-aware key-frame sampler.} Top-$M$ candidates are selected by confidence with temporal non-maximum suppression and center-repulsion training via $\mathcal{L}_{\mathrm{col}}$.
+\item \textbf{Reconstruction decoder.} Cross-attention predicts key-frame kinematic embeddings and frame-wise assignments.
+\item \textbf{Posture-centered fusion block.} Kinematic increments transform posture states, and gated blending controls update strength.
+\item \textbf{Kinematic integration layer.} Discrete integration reconstructs full motion trajectories from $(\hat v_t,\hat a_t)$.
+\end{enumerate}
+
+To improve stability and avoid collapsed solutions, training uses five design constraints:
+\begin{enumerate}
+\item \textbf{Diversity regularization:} penalize highly correlated key-frame embeddings through $\mathcal{L}_{\mathrm{div}}$.
+\item \textbf{Coverage regularization:} enforce minimum assignment mass per key-frame via $\mathcal{L}_{\mathrm{cov}}$.
+\item \textbf{Entropy control:} tune assignment sharpness with $\mathcal{L}_{\mathrm{ent}}$ to avoid degenerate routing.
+\item \textbf{Collision avoidance:} enforce temporal center separation with $\mathcal{L}_{\mathrm{col}}$.
+\item \textbf{Scale and dynamics preservation:} penalize frame-wise displacement norm drift with $\mathcal{L}_{\mathrm{scale}}$ and preserve kinematics with $\mathcal{L}_{\mathrm{dyn}}$.
+\end{enumerate}
+
+The complete architecture is shown in Fig.~\ref{fig:key_frame_detection_network_v2}.
+
+\begin{figure}[t]
+\centering
+\resizebox{\linewidth}{!}{%
+\begin{tikzpicture}[
+  node distance=4mm and 6mm,
+  box/.style={draw, rounded corners, align=center, minimum height=8mm, minimum width=24mm, font=\footnotesize},
+  arr/.style={-{Latex[length=2mm]}, thick}
+]
+\node[box] (input) {Input Skeleton\\Sequence $X$};
+\node[box, right=of input] (kin) {Kinematic\\Tokenization $(x,v,a)$};
+\node[box, right=of kin] (stgnn) {Spatial-Temporal\\GNN Encoder};
+\node[box, right=of stgnn] (trans) {Temporal\\Transformer};
+\node[box, right=of trans, minimum width=28mm] (heads) {Detection Heads\\(score/center/duration)};
+\node[box, right=of heads] (select) {Top-$M$ Selection\\+ Temporal NMS};
+\node[box, right=of select] (decode) {Cross-Attention\\Decoder};
+\node[box, below=of decode] (fuse) {Scale-Safe\\Fusion};
+\node[box, below=of fuse] (recon) {Reconstructed\\Sequence $\hat{F}$};
+\node[box, below=of heads] (dyn) {Dynamic Head\\$(\hat{x},\hat{v},\hat{a})$};
+\node[box, below=of stgnn] (loss) {Joint Loss\\$\mathcal{L}_{\mathrm{rec}}+\mathcal{L}_{\mathrm{det}}+\mathcal{L}_{\mathrm{smooth}}+\mathcal{L}_{\mathrm{col}}+\mathcal{L}_{\mathrm{scale}}+\mathcal{L}_{\mathrm{dyn}}$};
+
+\draw[arr] (input) -- (kin);
+\draw[arr] (kin) -- (stgnn);
+\draw[arr] (stgnn) -- (trans);
+\draw[arr] (trans) -- (heads);
+\draw[arr] (heads) -- (select);
+\draw[arr] (select) -- (decode);
+\draw[arr] (decode) -- (fuse);
+\draw[arr] (fuse) -- (recon);
+\draw[arr] (fuse.west) -- ++(-2.2,0) |- (dyn.east);
+\draw[arr] (dyn.west) -- ++(-3.5,0) |- (loss.east);
+\draw[arr] (heads) -- (loss);
+\draw[arr] (recon.west) -- ++(-5.5,0) |- (loss.east);
+\end{tikzpicture}
+}
+\caption{Kinematic key-frame detection and scale-safe fusion network design}
+\label{fig:key_frame_detection_network_v2}
+\end{figure}
+
+\section{Experimental Setup}
+\subsection{Datasets and splits}
+Experiments should be conducted on standard skeleton action benchmarks with official train/test splits [CITATION: benchmark dataset 1], [CITATION: benchmark dataset 2]. For each dataset, we report sequence length statistics, number of joints, and class distribution in the supplementary material.
+
+\subsection{Implementation details}
+Input joint coordinates are normalized per sequence and optionally augmented by random temporal cropping, speed perturbation, and joint jitter. Velocities and accelerations are computed on the fly from augmented positions. We train with AdamW, cosine learning-rate decay, and mixed precision. Hyperparameters include the number of key-frames $M$, temporal scale $\tau$, collision margin $\kappa$, and loss weights $\lambda_{\mathrm{rec}},\lambda_{\mathrm{det}},\lambda_{\mathrm{smooth}},\lambda_{\mathrm{col}},\lambda_{\mathrm{scale}},\lambda_{\mathrm{dyn}}$. Final values should be selected on a validation split.
+
+\subsection{Evaluation metrics}
+We evaluate four aspects:
+\begin{enumerate}
+\item \textbf{Reconstruction quality:} mean per-joint position error (MPJPE) and sequence-level reconstruction MSE.
+\item \textbf{Detection quality:} temporal IoU and center error between predicted and reference key-frame segments.
+\item \textbf{Kinematic fidelity:} velocity MSE and acceleration MSE between reconstructed and original sequences.
+\item \textbf{Task performance:} top-1/top-5 action classification accuracy when reconstructed or key-frame-only features are fed to a downstream classifier.
+\end{enumerate}
+
+\section{Results and Ablation}
+\subsection{Main comparison}
+Table~\ref{tab:main_results_v2} is reserved for comparison against representative baselines. Insert your measured values after running experiments.
+
+\begin{table}[t]
+\caption{Main comparison on benchmark datasets (placeholder values to be replaced).}
+\label{tab:main_results_v2}
+\centering
+\begin{tabular}{lcccc}
+\toprule
+Method & MPJPE$\downarrow$ & Vel-MSE$\downarrow$ & tIoU$\uparrow$ & Top-1 Acc.$\uparrow$ \\
+\midrule
+Temporal sampling baseline & -- & -- & -- & -- \\
+ST-GNN baseline & -- & -- & -- & -- \\
+Proposed method (v2) & -- & -- & -- & -- \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Ablation study}
+To isolate component contributions, evaluate:
+\begin{enumerate}
+\item Removing temporal Transformer (ST-GNN only).
+\item Replacing learned durations $d_m$ with fixed windows.
+\item Removing collision loss $\mathcal{L}_{\mathrm{col}}$.
+\item Removing scale loss $\mathcal{L}_{\mathrm{scale}}$.
+\item Removing dynamic consistency loss $\mathcal{L}_{\mathrm{dyn}}$.
+\item Varying key-frame count $M \in \{4, 8, 12, 16\}$.
+\end{enumerate}
+Report both accuracy and computational cost (FLOPs/latency) to show the efficiency-accuracy trade-off.
+
+\subsection{Qualitative analysis}
+Visualize key-frame assignments and reconstructed trajectories for representative action classes. Include failure cases where rapid transitions or heavy occlusions cause missed key events, and discuss potential remedies.
+
+\section{Limitations and Future Work}
+The current formulation assumes a fixed number of key-frames $M$ per sequence, which may be suboptimal for highly variable motion complexity. In addition, finite-difference kinematics can be noisy for low-frame-rate data. Future work includes adaptive key-frame cardinality, uncertainty-aware temporal windows, robust derivative estimators, and multimodal fusion with RGB or inertial signals.
+
+\section{Conclusion}
+This paper presents a constrained key-frame modeling framework for skeleton motion analysis in a kinematic feature space. By combining convex temporal assignment, collision-aware key-frame selection, scale-safe fusion, dynamic consistency supervision, and a hybrid ST-GNN/Transformer backbone, the method provides a principled balance between compact representation and temporal fidelity. The provided evaluation protocol and ablation plan support reproducible validation and future extensions.
+
+% \appendices
+% \section{Optional Appendix Title}
+% Include derivations, proofs, and supplemental details as needed.
+
+% \section*{Acknowledgment}
+% The authors would like to thank [Name/Institution] for [support/discussion/resources].
+
+% Keep one entry visible so template builds before real citations are added.
+\nocite{exampleRef}
+\bibliographystyle{IEEEtran}
+\bibliography{references}
+
+\end{document}

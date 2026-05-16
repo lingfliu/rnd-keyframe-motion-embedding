@@ -9,7 +9,8 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
 
-# Human3.6M 17-joint connectivity (common layout).
+# Human3.6M 17-joint connectivity (compact 0…16 order).
+# Joint names / full-32 indices: https://www.stubbornhuang.com/529/
 H36M_17_EDGES = [
     (0, 1),
     (1, 2),

@@ -1,12 +1,15 @@
 from __future__ import annotations
 
 import argparse
+import sys
 from pathlib import Path
 
 import matplotlib
+from matplotlib.animation import FuncAnimation
 from matplotlib.patches import Patch
 
-matplotlib.use("Agg")
+if "--interactive" not in sys.argv:
+    matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
 import torch
@@ -78,6 +81,12 @@ def parse_args() -> argparse.Namespace:
         default=-120.0,
         help="Matplotlib mplot3d azimuth (degrees). Default ~45° from cardinal for oblique frontal view.",
     )
+    p.add_argument(
+        "--interactive",
+        action="store_true",
+        help="Play 3D overlay in an interactive matplotlib window; skip PNG export and temporal_diagnostics.png.",
+    )
+    p.add_argument("--fps", type=float, default=24.0, help="Playback FPS when --interactive.")
     return p.parse_args()
 
 
@@ -301,8 +310,10 @@ def load_model_from_checkpoint(
 def main() -> None:
     args = parse_args()
     device = resolve_device(args.device)
+    interactive = bool(args.interactive)
     output_dir = Path(args.output_dir).expanduser().resolve()
-    output_dir.mkdir(parents=True, exist_ok=True)
+    if not interactive:
+        output_dir.mkdir(parents=True, exist_ok=True)
     data_root = Path(args.data_root).expanduser().resolve()
 
     viewer = Human36mDataView()
@@ -373,15 +384,18 @@ def main() -> None:
     center = 0.5 * (mins + maxs)
     radius = 0.6 * float(np.max(maxs - mins) + 1e-6)
 
-    for t in range(t_render):
+    _align_note = {
+        "none": "",
+        "snap_recon_root": " · pelvis-aligned",
+        "both_root_relative": " · root-relative",
+    }[args.spatial_align]
+
+    def _draw_overlay_frame(ti: int):
         fig = plt.figure(figsize=(6, 6))
         ax = fig.add_subplot(111, projection="3d")
-
-        # Use Human3.6M chain topology + color rules from dataview package.
-        # Distinguish original/reconstructed by line style.
         viewer.draw_frame_on_axis(
             ax=ax,
-            frame=orig_vis[t],
+            frame=orig_vis[ti],
             line_color="red",
             joint_color="red",
             alpha=0.95,
@@ -390,35 +404,74 @@ def main() -> None:
         )
         viewer.draw_frame_on_axis(
             ax=ax,
-            frame=reco_vis[t],
+            frame=reco_vis[ti],
             line_color="blue",
             joint_color="blue",
             alpha=0.55,
             linewidth=2.0,
             linestyle="--",
         )
-
-        _align_note = {
-            "none": "",
-            "snap_recon_root": " · pelvis-aligned",
-            "both_root_relative": " · root-relative",
-        }[args.spatial_align]
-        ax.set_title(f"Frame {t}{_align_note}")
+        ax.set_title(f"Frame {ti}{_align_note}")
         ax.set_xlabel("X")
         ax.set_ylabel("Y")
         ax.set_zlabel("Z")
         ax.set_proj_type("ortho")
-        # FK / xyz in Human36mDataView: spine lengthens roughly along +Z. elev≈0, azim=-90
-        # reads too flat and often looks upward from below; modest elev + rotated azim
-        # yields a standard oblique frontal (“45° style”) pose illustration.
         ax.view_init(elev=float(args.view_elev), azim=float(args.view_azim))
-
         ax.set_xlim3d([center[0] - radius, center[0] + radius])
         ax.set_ylim3d([center[1] - radius, center[1] + radius])
         ax.set_zlim3d([center[2] - radius, center[2] + radius])
         set_axes_equal_3d(ax)
         ax.grid(True, alpha=0.25)
+        return fig, ax
 
+    if interactive:
+        fig = plt.figure(figsize=(6, 6))
+        ax = fig.add_subplot(111, projection="3d")
+        fps = float(args.fps) if float(args.fps) > 1e-6 else 24.0
+        interval_ms = max(5.0, 1000.0 / fps)
+
+        def tick(ti: int) -> None:
+            ax.clear()
+            viewer.draw_frame_on_axis(
+                ax=ax,
+                frame=orig_vis[ti],
+                line_color="red",
+                joint_color="red",
+                alpha=0.95,
+                linewidth=2.4,
+                linestyle="-",
+            )
+            viewer.draw_frame_on_axis(
+                ax=ax,
+                frame=reco_vis[ti],
+                line_color="blue",
+                joint_color="blue",
+                alpha=0.55,
+                linewidth=2.0,
+                linestyle="--",
+            )
+            ax.set_title(f"Frame {ti}{_align_note}")
+            ax.set_xlabel("X")
+            ax.set_ylabel("Y")
+            ax.set_zlabel("Z")
+            ax.set_proj_type("ortho")
+            ax.view_init(elev=float(args.view_elev), azim=float(args.view_azim))
+            ax.set_xlim3d([center[0] - radius, center[0] + radius])
+            ax.set_ylim3d([center[1] - radius, center[1] + radius])
+            ax.set_zlim3d([center[2] - radius, center[2] + radius])
+            set_axes_equal_3d(ax)
+            ax.grid(True, alpha=0.25)
+
+        _ = FuncAnimation(fig, tick, frames=t_render, interval=interval_ms, repeat=True, blit=False)
+        plt.show(block=True)
+        print(
+            "Interactive window closed. (No PNG saved; omit --interactive to export frames + "
+            "temporal_diagnostics.png.)"
+        )
+        return
+
+    for t in range(t_render):
+        fig, ax = _draw_overlay_frame(t)
         out_path = output_dir / f"{t:04d}.png"
         fig.tight_layout()
         fig.savefig(out_path, dpi=160)

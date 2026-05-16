@@ -4,12 +4,18 @@ import argparse
 import json
 from pathlib import Path
 
+import numpy as np
 import torch
 from torch.utils.data import DataLoader
 
-from data_utils import MotionSplitDataset, load_split_npz
+from data_utils import (
+    MotionWindowDataset,
+    extract_temporal_window,
+    load_split_npz,
+    normalize_window,
+)
 from dataview import Human36mDataView
-from model import STGT
+from model import STGT, STGT2, STGT3, STGT4, STGT5
 
 
 def parse_args() -> argparse.Namespace:
@@ -20,6 +26,17 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--batch-size", type=int, default=64)
     p.add_argument("--num-workers", type=int, default=0)
     p.add_argument("--seq-len", type=int, default=96)
+    p.add_argument(
+        "--window-stride",
+        type=int,
+        default=None,
+        help="Temporal stride for evaluation windows. Default: checkpoint val_window_stride or seq_len.",
+    )
+    p.add_argument(
+        "--raw-angle-window-norm",
+        action="store_true",
+        help="Enable per-window z-score even for raw_angles. Default keeps raw_angles unnormalized.",
+    )
     p.add_argument("--device", type=str, default="auto", choices=["auto", "cpu", "cuda", "mps"])
     p.add_argument("--output", type=str, default=None)
     p.add_argument("--num-visualizations", type=int, default=5)
@@ -36,22 +53,17 @@ def parse_args() -> argparse.Namespace:
         action="store_false",
         help="Disable frame-by-frame comparative export.",
     )
-    # Keep weights aligned with train.py for aggregated self-supervised loss reporting.
-    p.add_argument("--w-rec", type=float, default=0.5)
-    p.add_argument("--w-smooth", type=float, default=0.1)
-    p.add_argument("--w-scale", type=float, default=0.1)
-    p.add_argument("--w-dyn", type=float, default=0.2)
-    p.add_argument("--w-cov", type=float, default=0.02)
-    p.add_argument("--w-div", type=float, default=0.02)
-    p.add_argument("--w-ent", type=float, default=0.01)
-    p.add_argument("--w-col", type=float, default=0.05)
+    # Match `train.py` loss aggregation.
+    p.add_argument("--w-rec", type=float, default=1.0)
+    p.add_argument("--w-kcount", type=float, default=0.02)
+    p.add_argument("--w-mkin", type=float, default=0.05)
     p.add_argument(
-        "--w-tcov",
-        type=float,
-        default=0.05,
+        "--arch",
+        type=str,
+        default="stgt",
+        choices=["stgt", "stgt2", "stgt3", "stgt4", "stgt5"],
+        help="Model architecture matching the checkpoint.",
     )
-    p.add_argument("--w-end", type=float, default=0.05)
-    p.add_argument("--w-cstatic", type=float, default=0.08)
     return p.parse_args()
 
 
@@ -73,14 +85,42 @@ def resolve_device(device_arg: str) -> torch.device:
     return torch.device("cpu")
 
 
+def detect_pose_representation(data_root: Path, split: str) -> str:
+    split_path = data_root / f"{split}.npz"
+    data = np.load(split_path, allow_pickle=True)
+    if "pose_representation" in data.files:
+        rep_arr = data["pose_representation"]
+        if rep_arr.size > 0:
+            return str(rep_arr.reshape(-1)[0])
+    return "xyz"
+
+
 def main() -> None:
     args = parse_args()
     device = resolve_device(args.device)
     ckpt_path = Path(args.checkpoint).expanduser().resolve()
     ckpt = torch.load(ckpt_path, map_location=device)
 
-    poses, labels = load_split_npz(args.data_root, args.split)
-    dataset = MotionSplitDataset(poses, labels, seq_len=args.seq_len)
+    data_root = Path(args.data_root).expanduser().resolve()
+    rep = detect_pose_representation(data_root, args.split)
+    poses, labels = load_split_npz(data_root, args.split)
+    cfg = ckpt.get("config", {})
+    stride = args.window_stride
+    if stride is None:
+        stride = int(cfg.get("val_window_stride", cfg.get("seq_len", args.seq_len)))
+    stride = max(1, int(stride))
+    normalize_windows = not (rep == "raw_angles" and not args.raw_angle_window_norm)
+    dataset = MotionWindowDataset(
+        poses,
+        labels,
+        seq_len=args.seq_len,
+        stride=stride,
+        normalize_windows=normalize_windows,
+    )
+    print(
+        f"MotionWindowDataset: {len(dataset)} windows, stride={stride}, "
+        f"seq_len={args.seq_len}, norm={normalize_windows}, rep={rep}"
+    )
     loader = DataLoader(
         dataset,
         batch_size=args.batch_size,
@@ -90,7 +130,6 @@ def main() -> None:
 
     num_joints = int(poses[0].shape[1])
     num_classes = int(ckpt["model"]["classifier.bias"].shape[0])
-    cfg = ckpt.get("config", {})
     hidden_dim = int(cfg.get("hidden_dim", 192))
     layers = int(cfg.get("layers", 2))
     num_heads = int(cfg.get("num_heads", 4))
@@ -100,20 +139,87 @@ def main() -> None:
     min_center_distance = float(cfg.get("min_center_distance", 4.0))
     min_assignment_mass = float(cfg.get("min_assignment_mass", 0.02))
     dyn_acc_weight = float(cfg.get("dyn_acc_weight", 0.5))
-    model = STGT(
-        num_joints=num_joints,
-        num_frames=args.seq_len,
-        num_classes=num_classes,
-        hidden_dim=hidden_dim,
-        num_transformer_layers=layers,
-        num_heads=num_heads,
-        dropout=dropout,
-        num_keyframes=num_keyframes,
-        dt=dt,
-        min_center_distance=min_center_distance,
-        min_assignment_mass=min_assignment_mass,
-        dyn_acc_weight=dyn_acc_weight,
-    ).to(device)
+    spatial_layers = int(cfg.get("spatial_layers", 2))
+
+    if args.arch == "stgt":
+        model = STGT(
+            num_joints=num_joints,
+            num_frames=args.seq_len,
+            num_classes=num_classes,
+            hidden_dim=hidden_dim,
+            num_transformer_layers=layers,
+            num_heads=num_heads,
+            dropout=dropout,
+            num_keyframes=num_keyframes,
+            dt=dt,
+            min_center_distance=min_center_distance,
+            min_assignment_mass=min_assignment_mass,
+            dyn_acc_weight=dyn_acc_weight,
+        ).to(device)
+    elif args.arch == "stgt2":
+        model = STGT2(
+            num_joints=num_joints,
+            num_frames=args.seq_len,
+            num_classes=num_classes,
+            hidden_dim=hidden_dim,
+            num_transformer_layers=layers,
+            num_heads=num_heads,
+            spatial_transformer_layers=spatial_layers,
+            dropout=dropout,
+            max_keyframes=num_keyframes,
+            dt=dt,
+            min_center_distance=min_center_distance,
+            min_assignment_mass=min_assignment_mass,
+            dyn_acc_weight=dyn_acc_weight,
+        ).to(device)
+    elif args.arch == "stgt3":
+        model = STGT3(
+            num_joints=num_joints,
+            num_frames=args.seq_len,
+            num_classes=num_classes,
+            hidden_dim=hidden_dim,
+            num_transformer_layers=layers,
+            num_heads=num_heads,
+            spatial_transformer_layers=spatial_layers,
+            dropout=dropout,
+            max_keyframes=num_keyframes,
+            dt=dt,
+            min_center_distance=min_center_distance,
+            min_assignment_mass=min_assignment_mass,
+            dyn_acc_weight=dyn_acc_weight,
+        ).to(device)
+    elif args.arch == "stgt4":
+        model = STGT4(
+            num_joints=num_joints,
+            num_frames=args.seq_len,
+            num_classes=num_classes,
+            hidden_dim=hidden_dim,
+            num_transformer_layers=layers,
+            num_heads=num_heads,
+            spatial_transformer_layers=spatial_layers,
+            dropout=dropout,
+            max_keyframes=num_keyframes,
+            dt=dt,
+            min_center_distance=min_center_distance,
+            min_assignment_mass=min_assignment_mass,
+            dyn_acc_weight=dyn_acc_weight,
+        ).to(device)
+    else:
+        model = STGT5(
+            num_joints=num_joints,
+            num_frames=args.seq_len,
+            num_classes=num_classes,
+            hidden_dim=hidden_dim,
+            num_transformer_layers=layers,
+            num_heads=num_heads,
+            spatial_transformer_layers=spatial_layers,
+            dropout=dropout,
+            max_keyframes=num_keyframes,
+            dt=dt,
+            min_center_distance=min_center_distance,
+            min_assignment_mass=min_assignment_mass,
+            dyn_acc_weight=dyn_acc_weight,
+        ).to(device)
     model.load_state_dict(ckpt["model"])
     model.eval()
 
@@ -121,7 +227,8 @@ def main() -> None:
     total = 0
     total_mpjpe = 0.0
     total_rec = 0.0
-    total_dyn = 0.0
+    total_kcount = 0.0
+    total_mkin = 0.0
     vis_dir = Path(args.vis_dir).expanduser().resolve()
     vis_dir.mkdir(parents=True, exist_ok=True)
     viewer = Human36mDataView()
@@ -136,22 +243,15 @@ def main() -> None:
             logits, aux, recon = model(x, return_aux=True, return_reconstruction=True)
             loss = (
                 args.w_rec * aux["rec_loss"]
-                + args.w_smooth * aux["smooth_loss"]
-                + args.w_scale * aux["scale_loss"]
-                + args.w_dyn * aux["dyn_loss"]
-                + args.w_cov * aux["cov_loss"]
-                + args.w_div * aux["div_loss"]
-                + args.w_ent * aux["ent_loss"]
-                + args.w_col * aux["col_loss"]
-                + args.w_tcov * aux["temporal_coverage_loss"]
-                + args.w_end * aux["endpoint_loss"]
-                + args.w_cstatic * aux["coverage_static_loss"]
+                + args.w_kcount * aux["keyframe_count_loss"]
+                + args.w_mkin * aux["motion_kinematic_loss"]
             )
             batch_size = int(x.size(0))
             total_loss += float(loss.item()) * batch_size
             total_mpjpe += float(aux["mpjpe"].detach().item()) * batch_size
             total_rec += float(aux["rec_loss"].detach().item()) * batch_size
-            total_dyn += float(aux["dyn_loss"].detach().item()) * batch_size
+            total_kcount += float(aux["keyframe_count_loss"].detach().item()) * batch_size
+            total_mkin += float(aux["motion_kinematic_loss"].detach().item()) * batch_size
             total += batch_size
 
             if saved < args.num_visualizations:
@@ -163,16 +263,19 @@ def main() -> None:
                     # For visual consistency with dataview_manual, use raw dataview
                     # sequence (with representation-aware conversion) instead of
                     # normalized dataloader tensors.
-                    global_idx = sample_offset + i
-                    raw_seq = viewer.load_sequence_sample(
-                        data_root=args.data_root,
-                        split=args.split,
-                        index=global_idx,
-                        seq_len=args.seq_len,
+                    window_flat_idx = sample_offset + i
+                    si, st = dataset.windows[window_flat_idx]
+                    raw_pose = np.asarray(poses[si], dtype=np.float32)
+                    chunk, _ = extract_temporal_window(
+                        raw_pose, args.seq_len, start=st, crop_mode="first"
                     )
-                    raw_tensor = torch.from_numpy(raw_seq).unsqueeze(0).to(device)
+                    if normalize_windows:
+                        win_np = normalize_window(chunk)
+                    else:
+                        win_np = chunk
+                    win_tensor = torch.from_numpy(win_np).float().unsqueeze(0).to(device)
                     _, _, raw_recon = model(
-                        raw_tensor, return_aux=True, return_reconstruction=True
+                        win_tensor, return_aux=True, return_reconstruction=True
                     )
                     x_in = raw_recon["x_input"][0].detach().cpu().numpy()
                     x_out = raw_recon["x_recon"][0].detach().cpu().numpy()
@@ -181,14 +284,16 @@ def main() -> None:
                     keyframe_reports.append(
                         {
                             "sample_visualization_index": saved,
-                            "sample_global_index": int(global_idx),
+                            "window_index": int(window_flat_idx),
+                            "sequence_index": int(si),
+                            "window_start": int(st),
                             "label": int(labels[i]),
                             "keyframe_positions": key_centers,
                             "keyframe_durations": key_durations,
                         }
                     )
                     print(
-                        f"[keyframes] sample={saved} global_idx={global_idx} "
+                        f"[keyframes] sample={saved} seq={si} start={st} win_idx={window_flat_idx} "
                         f"positions={key_centers} durations={key_durations}"
                     )
                     if args.per_frame_comparison:
@@ -201,7 +306,7 @@ def main() -> None:
                                 frame_a=x_in[t],
                                 frame_b=x_out[t],
                                 output_path=out_path,
-                                title=f"{args.split} sample={saved} frame={t} label={labels[i]}",
+                                title=f"{args.split} sample={saved} seq={si} t={t} label={labels[i]}",
                                 color_a="red",
                                 color_b="blue",
                             )
@@ -211,11 +316,16 @@ def main() -> None:
 
     metrics = {
         "split": args.split,
-        "num_samples": total,
+        "num_windows": total,
+        "window_stride": stride,
+        "seq_len": args.seq_len,
+        "pose_representation": rep,
+        "window_normalized": bool(normalize_windows),
         "loss": total_loss / max(1, total),
         "mpjpe": total_mpjpe / max(1, total),
         "rec_loss": total_rec / max(1, total),
-        "dyn_loss": total_dyn / max(1, total),
+        "keyframe_count_loss": total_kcount / max(1, total),
+        "motion_kinematic_loss": total_mkin / max(1, total),
         "num_visualizations_saved": saved,
         "num_frame_figures_saved": frame_figures_saved,
         "per_frame_comparison": args.per_frame_comparison,

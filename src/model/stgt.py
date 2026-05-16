@@ -34,25 +34,14 @@ class STGT(nn.Module):
     """
     ST-GNN + Transformer + semantic kinematic decomposition.
 
-    1) Kinematic streams p/v/a → InflectionNet (only selects where keyframes attach).
-    2) Separate duration / confidence heads on *gathered key tokens* only.
-    3) **Coverage softmax** π(t,*) over (ρ_t, u_{t,1..M}), where ρ absorbs “no local
-       kinematics explain this step” mass (historical residue + quasi-static posture).
-    4) **Posture path** b_lat(t): seed from observed first-frame + encoder; steps scale
-       with ρ_t (“cumulative posture transition”).
-    5) **Kinematic integral path** (causal): ψ_m(t)×u_{t,m} summed over keys; u is built from
-       forward-only kernels (**no mass for t < center**), then cumulative sum → residual.
-       The latent increment is **zero at t=0** (integral anchored at zero onset); joint kin at
-       frame 0 is zero. The conditioning first frame lives in the posture path so
-       \\hat{X}_0 = x_0.
-
-    Total reconstruction: \\hat{X}_t ≈ Decoder_b(b_lat_t) + Decoder_k(K_t).
-    Inflection semantics: no longer directly mixes embeddings for full pose—mixing applies
-    to *who explains local motion increments* vs posture-only steps.
-
-    Auxiliary reconstruction / dynamics losses are optionally computed after subtracting the
-    per-frame pelvis translation (joint 0), so gradients and logged MPJPE are not dominated
-    by global trajectory mismatch.
+    1) Latent ``frame_tokens``: temporal Transformer over pose-derived tokens — used **only**
+       to pool joint features for InflectionNet context (scores still from v/a) and for
+       classifier fusion. Keyframe **indices** come from NMS on ``inflection_score``.
+    2) **Reconstruction is entirely in pose space** ``ℝ^{B×T×J×3}``: background = causal sum
+       of ρ-gated **observed** frame differences ``x_t−x_{t−1}``; kinematic = causal sum of
+       coverage-weighted pulses ψ(t,m) where ψ is an MLP on **(x_t − x_{key_m})** and
+       causal bandwidth features (no latent integral + linear decode to joints).
+    3) Duration / confidence heads read **flattened key poses** ``x[key_m]``, not latent tokens.
     """
 
     def __init__(
@@ -145,42 +134,27 @@ class STGT(nn.Module):
         )
         self.token_norm = nn.LayerNorm(hidden_dim)
 
-        # Heads on gathered key-frame tokens only (duration / confidence detach from locator).
-        self.duration_head = nn.Linear(hidden_dim, 1)
-        self.conf_head = nn.Linear(hidden_dim, 1)
-        self.first_frame_conf_bias = nn.Parameter(torch.tensor(1.0))
-        self.first_frame_dur_bias = nn.Parameter(torch.tensor(0.5))
         self.min_keyframe_duration = 2.0
         self.inflection_nms_kernel = 5
-
-        # --- Coverage (ρ background + kinematic logits) ---
-        self.rho_logit_head = nn.Linear(hidden_dim, 1)
-
-        # --- Posture accumulation path ---
-        posture_lat_dim = hidden_dim // 3
-        self.posture_lat_dim = posture_lat_dim
-        seed_in = num_joints * in_channels + hidden_dim
-        self.posture_seed_mlp = nn.Sequential(
-            nn.Linear(seed_in, hidden_dim),
-            nn.GELU(),
-            nn.Linear(hidden_dim, posture_lat_dim),
-        )
-        self.posture_step_mlp = nn.Sequential(
-            nn.LayerNorm(hidden_dim),
-            nn.Linear(hidden_dim, posture_lat_dim),
-        )
-        self.posture_lat_to_joint = nn.Linear(posture_lat_dim, num_joints * in_channels)
-
-        # --- Kinematic pulses ψ_m(t): exp kernel prior + learnt residual along time ---
-        kin_lat_dim = hidden_dim // 2
-        self.kinematic_lat_dim = kin_lat_dim
         self.num_rel_bands = 16
+
+        pose_feat_dim = num_joints * in_channels
+
+        self.duration_head = nn.Linear(pose_feat_dim, 1)
+        self.conf_head = nn.Linear(pose_feat_dim, 1)
+        self.first_frame_conf_bias = nn.Parameter(torch.tensor(1.0))
+        self.first_frame_dur_bias = nn.Parameter(torch.tensor(0.5))
+
+        # ρ logits: per-frame from observed pose flattening only.
+        self.rho_logit_head = nn.Linear(pose_feat_dim, 1)
+
+        # Pulse ψ in pose space: (x_t − x_key_m) + Fourier(τ) → Δ pose [J*C].
+        kin_pose_in = pose_feat_dim + self.num_rel_bands
         self.kinematic_pulse_mlp = nn.Sequential(
-            nn.Linear(hidden_dim + self.num_rel_bands, kin_lat_dim),
+            nn.Linear(kin_pose_in, hidden_dim // 2),
             nn.GELU(),
-            nn.Linear(kin_lat_dim, kin_lat_dim),
+            nn.Linear(hidden_dim // 2, pose_feat_dim),
         )
-        self.kinematic_lat_to_joint = nn.Linear(kin_lat_dim, num_joints * in_channels)
 
         self.posture_to_token = nn.Linear(in_channels, hidden_dim)
 
@@ -252,16 +226,39 @@ class STGT(nn.Module):
         ang = math.pi * rel.unsqueeze(-1) * scales
         return torch.cat([torch.sin(ang), torch.cos(ang)], dim=-1)
 
+    def _center_spacing_stats(
+        self, centers: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        if centers.size(1) <= 1:
+            z = centers.new_zeros(())
+            return z, z
+        c1 = centers.unsqueeze(2)
+        c2 = centers.unsqueeze(1)
+        pair_dist = torch.abs(c1 - c2)
+        eye_k = torch.eye(centers.size(1), device=centers.device, dtype=centers.dtype).unsqueeze(0)
+        valid_pair = 1.0 - eye_k
+        center_pair_dist = (pair_dist * valid_pair).sum(dim=(1, 2)) / (
+            valid_pair.sum(dim=(1, 2)) + self.eps
+        )
+        avg_center_distance = center_pair_dist.mean()
+        min_center_distance = (pair_dist + eye_k * 1e6).amin(dim=(1, 2)).mean()
+        return avg_center_distance, min_center_distance
+
+    def _motion_kinematic_loss(self, xt: torch.Tensor, rho: torch.Tensor) -> torch.Tensor:
+        """Penalize posture mass rho on frames with large observed displacement (boosts kinematic softmax mass)."""
+        if xt.size(1) < 2:
+            return xt.new_zeros(())
+        disp = torch.norm((xt[:, 1:] - xt[:, :-1]).flatten(start_dim=2), dim=-1)
+        rho_m = rho[:, 1:]
+        w = disp / (disp.mean(dim=1, keepdim=True) + self.eps)
+        return (w * rho_m).mean()
+
     def _compute_aux_losses(
         self,
         x_target: torch.Tensor,
         x_hat: torch.Tensor,
-        rho: torch.Tensor,
-        u: torch.Tensor,
-        coverage_probs: torch.Tensor,
-        key_tokens: torch.Tensor,
-        centers: torch.Tensor,
         confidence: torch.Tensor,
+        rho: torch.Tensor,
     ) -> dict[str, torch.Tensor]:
         # Root-relative geometry: avoid penalizing global trajectory / pelvis drift the
         # model is not obligated to reconstruct (classification still uses absolute x).
@@ -274,107 +271,15 @@ class STGT(nn.Module):
 
         rec_loss = F.mse_loss(xh, xt)
         mpjpe = torch.norm(xh - xt, dim=-1).mean()
-
-        smooth_loss = F.mse_loss(
-            xh[:, 1:] - xh[:, :-1], xt[:, 1:] - xt[:, :-1]
-        )
-
-        target_disp = torch.norm(
-            (xt[:, 1:] - xt[:, :-1]).flatten(start_dim=2), dim=-1
-        )
-        recon_disp = torch.norm(
-            (xh[:, 1:] - xh[:, :-1]).flatten(start_dim=2), dim=-1
-        )
-        scale_loss = torch.mean(
-            ((recon_disp / (target_disp + self.eps)) - 1.0) ** 2
-        )
-
-        v_target_r = self._temporal_diff(xt)
-        v_hat_r = self._temporal_diff(xh)
-        a_target_r = self._temporal_diff(v_target_r)
-        a_hat_r = self._temporal_diff(v_hat_r)
-        dyn_loss = F.mse_loss(v_hat_r, v_target_r) + self.dyn_acc_weight * F.mse_loss(
-            a_hat_r, a_target_r
-        )
-
-        # Coverage: each kinematic key-slot should receive mass from u(t,m) over time.
-        assignment_mass = u.mean(dim=1)  # [B, K]
-        cov_violation = torch.relu(self.min_assignment_mass - assignment_mass)
-        cov_loss = torch.mean(cov_violation**2)
-
-        # Diversity: discourage highly correlated key-frame embeddings.
-        key_norm = F.normalize(key_tokens, dim=-1)
-        sim = torch.matmul(key_norm, key_norm.transpose(1, 2))
-        eye = torch.eye(sim.size(-1), device=sim.device).unsqueeze(0)
-        div_loss = torch.mean(((sim * (1.0 - eye)) ** 2))
-
-        # Sharpen / stabilize full coverage distribution (ρ plus keys).
-        ent = -torch.sum(coverage_probs * torch.log(coverage_probs + self.eps), dim=-1)
-        ent_loss = ent.mean()
-
-        # When ρ is high (“posture-only”), keep predicted motion locally static.
-        rho_pair = rho[:, :-1]
-        dx_hat_sq = ((xh[:, 1:] - xh[:, :-1]) ** 2).mean(dim=(2, 3))
-        coverage_static_loss = (rho_pair.clamp(0.0, 1.0) * dx_hat_sq).mean()
-
-        # Collision avoidance on key-frame centers.
-        if centers.size(1) > 1:
-            c1 = centers.unsqueeze(2)
-            c2 = centers.unsqueeze(1)
-            pair_dist = torch.abs(c1 - c2)
-            conf_mat = confidence.unsqueeze(2) * confidence.unsqueeze(1)
-            col_penalty = torch.relu(self.min_center_distance - pair_dist) ** 2
-            eye_k = torch.eye(centers.size(1), device=centers.device).unsqueeze(0)
-            col_loss = torch.mean(col_penalty * conf_mat * (1.0 - eye_k))
-            valid_pair = (1.0 - eye_k)
-            center_pair_dist = (pair_dist * valid_pair).sum(dim=(1, 2)) / (
-                valid_pair.sum(dim=(1, 2)) + self.eps
-            )
-            avg_center_distance = center_pair_dist.mean()
-            min_center_distance = (
-                pair_dist + eye_k * 1e6
-            ).amin(dim=(1, 2)).mean()
-        else:
-            col_loss = centers.new_zeros(())
-            avg_center_distance = centers.new_zeros(())
-            min_center_distance = centers.new_zeros(())
-
-        # Temporal center coverage:
-        # encourage centers to spread from start to end instead of clustering.
-        k = centers.size(1)
-        if k > 1:
-            centers_sorted, _ = torch.sort(centers, dim=1)
-            target_centers = torch.linspace(
-                0.0,
-                float(self.num_frames - 1),
-                steps=k,
-                device=centers.device,
-                dtype=centers.dtype,
-            ).unsqueeze(0).expand_as(centers_sorted)
-            temporal_coverage_loss = F.mse_loss(centers_sorted, target_centers)
-            endpoint_loss = (
-                F.mse_loss(centers_sorted[:, 0], target_centers[:, 0])
-                + F.mse_loss(centers_sorted[:, -1], target_centers[:, -1])
-            )
-        else:
-            temporal_coverage_loss = centers.new_zeros(())
-            endpoint_loss = centers.new_zeros(())
+        # V1 has no key_gate: sum of slot confidences as the soft keyframe count to push down.
+        keyframe_count_loss = confidence.sum(dim=1).mean()
+        motion_kinematic_loss = self._motion_kinematic_loss(xt, rho)
 
         return {
             "rec_loss": rec_loss,
-            "smooth_loss": smooth_loss,
-            "scale_loss": scale_loss,
-            "dyn_loss": dyn_loss,
-            "cov_loss": cov_loss,
-            "div_loss": div_loss,
-            "ent_loss": ent_loss,
-            "coverage_static_loss": coverage_static_loss,
-            "col_loss": col_loss,
-            "temporal_coverage_loss": temporal_coverage_loss,
-            "endpoint_loss": endpoint_loss,
             "mpjpe": mpjpe,
-            "avg_center_distance": avg_center_distance,
-            "min_center_distance": min_center_distance,
+            "keyframe_count_loss": keyframe_count_loss,
+            "motion_kinematic_loss": motion_kinematic_loss,
         }
 
     def forward(
@@ -430,7 +335,6 @@ class STGT(nn.Module):
         # --- Key indices from InflectionNet (locator stays kinematic-space only). ---
         b = frame_tokens.size(0)
         k = min(self.num_keyframes, t)
-        d = frame_tokens.size(-1)
         first_idx = torch.zeros(b, 1, dtype=torch.long, device=x.device)
 
         if k > 1:
@@ -479,12 +383,12 @@ class STGT(nn.Module):
             key_idx = first_idx
 
         key_centers = key_idx.float()
-        gather_idx_exp = key_idx.unsqueeze(-1).expand(b, k, d)
-        key_tokens = torch.gather(frame_tokens, 1, gather_idx_exp)
+        batch_ar = torch.arange(b, device=x.device).unsqueeze(1)
+        key_x = x[batch_ar, key_idx]
 
-        # --- Duration / confidence only on gathered key tokens (independent of Inflection magnitudes). ---
-        raw_dur_k = self.duration_head(key_tokens).squeeze(-1)
-        raw_conf_k = self.conf_head(key_tokens).squeeze(-1)
+        key_feat = key_x.reshape(b, k, -1)
+        raw_dur_k = self.duration_head(key_feat).squeeze(-1)
+        raw_conf_k = self.conf_head(key_feat).squeeze(-1)
         key_duration = self.min_keyframe_duration + F.softplus(raw_dur_k) + self.eps
         key_confidence = torch.sigmoid(raw_conf_k)
         first_frame_conf_prior = torch.sigmoid(self.first_frame_conf_bias)
@@ -505,7 +409,8 @@ class STGT(nn.Module):
         # --- Causal coverage / kinematics: only frames t >= center get key mass. ---
         tau, tau_fwd = self._causal_kinematic_lag(time_grid, key_centers)
         forward_active = self._forward_active_mask(tau)
-        rho_logit = self.rho_logit_head(frame_tokens).squeeze(-1)  # [B, T]
+        pose_flat = x.reshape(b, t, -1)
+        rho_logit = self.rho_logit_head(pose_flat).squeeze(-1)  # [B, T]
         kernel = (
             forward_active
             * key_confidence.unsqueeze(1)
@@ -524,39 +429,26 @@ class STGT(nn.Module):
         rho = coverage_probs[..., 0]
         u = coverage_probs[..., 1:]
 
-        # --- Kinematic integral path: ψ_m(t) ⊗ u, cumsum in time, decode to joints. ---
+        # --- Kinematic integral in pose space: cumsum of Σ_m u ψ_m (ψ is Δ-pose from x). ---
         rel = tau_fwd / (key_duration.unsqueeze(1) + self.eps)
         bands = self._relational_bands(rel)
-        key_expand = key_tokens.unsqueeze(1).expand(b, t, k, d)
-        pulse_in = torch.cat([key_expand, bands], dim=-1)
-        psi = self.kinematic_pulse_mlp(pulse_in) * forward_active.unsqueeze(-1)
-        kin_lat_step = (u.unsqueeze(-1) * psi).sum(dim=2)
-        # No latent increment at onset: integral K_0 = 0 (causal story: kin accumulates from t≥1).
-        t0_mask = kin_lat_step.new_ones((b, t, 1))
-        t0_mask[:, 0, :] = 0.0
-        kin_lat_step = kin_lat_step * t0_mask
-        kin_lat_integral = torch.cumsum(kin_lat_step, dim=1)
-        kin_joint = self.kinematic_lat_to_joint(kin_lat_integral).view(
-            b, t, self.num_joints, self.in_channels
-        )
-        # Linear decode can still emit bias at t=0; force zero joint-level kinematic residue there.
-        kin_joint = torch.cat(
-            [torch.zeros_like(kin_joint[:, :1]), kin_joint[:, 1:]], dim=1
-        )
+        delta_pose = x.unsqueeze(2) - key_x.unsqueeze(1)
+        pulse_in = torch.cat([delta_pose.reshape(b, t, k, -1), bands], dim=-1)
+        psi_flat = self.kinematic_pulse_mlp(pulse_in)
+        psi = psi_flat.view(b, t, k, self.num_joints, self.in_channels)
+        kin_step = (
+            u.unsqueeze(-1).unsqueeze(-1)
+            * psi
+            * forward_active.unsqueeze(-1).unsqueeze(-1)
+        ).sum(dim=2)
+        t0_mask = kin_step.new_ones((b, t, 1, 1))
+        t0_mask[:, 0, :, :] = 0.0
+        kin_step = kin_step * t0_mask
+        kin_joint = torch.cumsum(kin_step, dim=1)
 
-        # --- Posture transition path: seed from first frame + tokens; steps gated by ρ. ---
-        x0_flat = x[:, 0].reshape(b, -1)
-        seed_in = torch.cat([x0_flat, frame_tokens[:, 0]], dim=-1)
-        posture_seed = self.posture_seed_mlp(seed_in)
-        posture_step = self.posture_step_mlp(frame_tokens)
-        b_lat = posture_seed.unsqueeze(1) + torch.cumsum(
-            rho.unsqueeze(-1) * posture_step, dim=1
-        )
-        post_joint = self.posture_lat_to_joint(b_lat).view(
-            b, t, self.num_joints, self.in_channels
-        )
-        # Carry the observed first frame in posture so post_0 + kin_0 (=0) matches x_0.
-        post_joint = torch.cat([x[:, :1], post_joint[:, 1:]], dim=1)
+        # --- Background / posture path: ρ-gated cumulative **observed** frame differences. ---
+        dx = torch.cat([torch.zeros_like(x[:, :1]), x[:, 1:] - x[:, :-1]], dim=1)
+        post_joint = x[:, :1] + torch.cumsum(rho.unsqueeze(-1).unsqueeze(-1) * dx, dim=1)
 
         x_hat = post_joint + kin_joint
 
@@ -584,13 +476,12 @@ class STGT(nn.Module):
         aux = self._compute_aux_losses(
             x_target=x,
             x_hat=x_hat,
-            rho=rho,
-            u=u,
-            coverage_probs=coverage_probs,
-            key_tokens=key_tokens,
-            centers=key_centers,
             confidence=key_confidence,
+            rho=rho,
         )
+        acd, mcd = self._center_spacing_stats(key_centers)
+        aux["avg_center_distance"] = acd
+        aux["min_center_distance"] = mcd
         aux["avg_key_score"] = key_scores.mean()
         aux["avg_gate"] = rho.mean()
         aux["avg_rho"] = rho.mean()
@@ -599,6 +490,7 @@ class STGT(nn.Module):
         aux["inflection_sparsity"] = (inflection_score > 0.5).float().mean()
         aux["first_key_confidence"] = key_confidence[:, 0].mean()
         aux["first_key_duration"] = key_duration[:, 0].mean()
+        aux["inflection_score"] = inflection_score
         if return_aux and return_reconstruction:
             return logits, aux, recon
         if return_aux:

@@ -1,0 +1,203 @@
+"""
+Render a Human3.6M-format motion clip as per-frame 3D skeleton PNGs using dataview topology.
+
+Unlike ``visualization_v2.py``, this script needs **no model checkpoint**: it only plots the
+stored sequence after optional resampling and FK (``raw_angles``).
+
+Example::
+
+    PYTHONPATH=src python src/motion_seq_visualization.py \\
+      --data-root runs/human36m_parsed --split val --index 7 \\
+      --output-dir runs/motion_seq_preview --spatial-align root_relative
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path
+
+import matplotlib
+
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+import numpy as np
+
+from data_utils import _resample_to_length, load_split_npz
+from dataview import Human36mDataView
+
+
+def _detect_pose_representation(data_root: Path, split: str) -> str:
+    split_path = data_root / f"{split}.npz"
+    data = np.load(split_path, allow_pickle=True)
+    if "pose_representation" in data.files:
+        rep_arr = data["pose_representation"]
+        if rep_arr.size > 0:
+            return str(rep_arr.reshape(-1)[0])
+    return "xyz"
+
+
+def parse_args() -> argparse.Namespace:
+    p = argparse.ArgumentParser(description="Motion sequence-only 3D skeleton frames (Human36mDataView).")
+    p.add_argument("--data-root", type=str, default="runs/human36m_parsed")
+    p.add_argument("--split", type=str, default="val", choices=["train", "val", "test"])
+    p.add_argument("--index", type=int, default=0, help="Sequence index inside the split npz.")
+    p.add_argument(
+        "--seq-len",
+        type=int,
+        default=96,
+        help="Resample temporal length (-1 keeps original clip length before any resampling).",
+    )
+    p.add_argument("--output-dir", type=str, default="runs/motion_seq_vis")
+    p.add_argument(
+        "--max-frames",
+        type=int,
+        default=-1,
+        help="Maximum frames to write (-1 = all).",
+    )
+    p.add_argument(
+        "--pose-representation",
+        type=str,
+        default="auto",
+        choices=["auto", "xyz", "raw_angles"],
+        help="'auto' reads tag from split npz; otherwise force interpretation.",
+    )
+    p.add_argument(
+        "--spatial-align",
+        type=str,
+        default="none",
+        choices=["none", "root_relative"],
+        help="root_relative: subtract joint 0 each frame for articulation-fixed view.",
+    )
+    p.add_argument("--view-elev", type=float, default=22.0)
+    p.add_argument("--view-azim", type=float, default=-120.0)
+    p.add_argument("--line-color", type=str, default="darkgreen")
+    p.add_argument("--joint-color", type=str, default="darkgreen")
+    p.add_argument("--linewidth", type=float, default=2.4)
+    return p.parse_args()
+
+
+def _subtract_root(frame: np.ndarray, root_index: int = 0) -> np.ndarray:
+    fr = np.array(frame, dtype=np.float32, copy=True)
+    fr -= fr[root_index:root_index + 1]
+    return fr
+
+
+def set_axes_equal_3d(ax: plt.Axes) -> None:
+    x_limits = ax.get_xlim3d()
+    y_limits = ax.get_ylim3d()
+    z_limits = ax.get_zlim3d()
+    x_range = abs(x_limits[1] - x_limits[0])
+    y_range = abs(y_limits[1] - y_limits[0])
+    z_range = abs(z_limits[1] - z_limits[0])
+    radius = 0.5 * max(x_range, y_range, z_range)
+    x_mid = np.mean(x_limits)
+    y_mid = np.mean(y_limits)
+    z_mid = np.mean(z_limits)
+    ax.set_xlim3d([x_mid - radius, x_mid + radius])
+    ax.set_ylim3d([y_mid - radius, y_mid + radius])
+    ax.set_zlim3d([z_mid - radius, z_mid + radius])
+
+
+def main() -> None:
+    args = parse_args()
+    data_root = Path(args.data_root).expanduser().resolve()
+    output_dir = Path(args.output_dir).expanduser().resolve()
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    rep = (
+        _detect_pose_representation(data_root, args.split)
+        if args.pose_representation == "auto"
+        else args.pose_representation
+    )
+
+    poses, labels = load_split_npz(str(data_root), args.split)
+    if len(labels) == 0:
+        raise RuntimeError(f"Split '{args.split}' is empty.")
+    idx = max(0, min(int(args.index), len(poses) - 1))
+
+    seq = np.asarray(poses[idx], dtype=np.float32)
+    t_orig = int(seq.shape[0])
+    target_len = t_orig if int(args.seq_len) < 1 else int(args.seq_len)
+    seq_rs = seq if target_len == t_orig else _resample_to_length(seq, target_len)
+
+    if rep == "raw_angles":
+        seq_xyz = Human36mDataView.angles_sequence_to_xyz(seq_rs)
+    else:
+        seq_xyz = seq_rs.astype(np.float32, copy=False)
+
+    t_total = seq_xyz.shape[0]
+    t_render = t_total if args.max_frames < 0 else min(t_total, int(args.max_frames))
+
+    vis_frames = np.empty((t_render,) + seq_xyz.shape[1:], dtype=np.float32)
+    for t in range(t_render):
+        f = seq_xyz[t]
+        if args.spatial_align == "none":
+            vis_frames[t] = np.asarray(f, dtype=np.float32)
+        elif args.spatial_align == "root_relative":
+            vis_frames[t] = _subtract_root(f, 0)
+        else:
+            raise ValueError(args.spatial_align)
+
+    stack = vis_frames.reshape(t_render, -1, seq_xyz.shape[-1])
+    mins = stack.min(axis=(0, 1))
+    maxs = stack.max(axis=(0, 1))
+    center = 0.5 * (mins + maxs)
+    radius = 0.55 * float(np.max(maxs - mins) + 1e-6)
+
+    viewer = Human36mDataView()
+    lbl = int(labels[idx]) if idx < len(labels) else -1
+
+    for t in range(t_render):
+        fig = plt.figure(figsize=(6, 6))
+        ax = fig.add_subplot(111, projection="3d")
+        viewer.draw_frame_on_axis(
+            ax=ax,
+            frame=vis_frames[t],
+            line_color=args.line_color,
+            joint_color=args.joint_color,
+            alpha=0.95,
+            linewidth=float(args.linewidth),
+            linestyle="-",
+        )
+        align_note = {"none": "", "root_relative": " · root-relative"}[args.spatial_align]
+        ax.set_title(f"{args.split}[{idx}] frame {t}/{t_render - 1} label={lbl}{align_note}")
+        ax.set_xlabel("X")
+        ax.set_ylabel("Y")
+        ax.set_zlabel("Z")
+        ax.set_proj_type("ortho")
+        ax.view_init(elev=float(args.view_elev), azim=float(args.view_azim))
+        ax.set_xlim3d([center[0] - radius, center[0] + radius])
+        ax.set_ylim3d([center[1] - radius, center[1] + radius])
+        ax.set_zlim3d([center[2] - radius, center[2] + radius])
+        set_axes_equal_3d(ax)
+        ax.grid(True, alpha=0.25)
+        out_path = output_dir / f"{t:04d}.png"
+        fig.tight_layout()
+        fig.savefig(out_path, dpi=160)
+        plt.close(fig)
+
+    meta = {
+        "split": args.split,
+        "index": idx,
+        "label": lbl,
+        "pose_representation": rep,
+        "spatial_align": args.spatial_align,
+        "t_orig": t_orig,
+        "t_resampled": t_total,
+        "t_render": t_render,
+        "seq_len_requested": args.seq_len,
+        "output_dir": str(output_dir),
+    }
+    meta_path = output_dir / "manifest.json"
+    meta_path.write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
+
+    print(
+        f"Saved {t_render} frames under {output_dir} "
+        f"(pose_representation={rep}, spatial_align={args.spatial_align}). "
+        f"Wrote {meta_path}"
+    )
+
+
+if __name__ == "__main__":
+    main()
