@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import math
 from pathlib import Path
 
 import matplotlib.pyplot as plt
@@ -79,113 +78,10 @@ class Human36mDataView(BaseView):
 
     @staticmethod
     def angles_sequence_to_xyz(seq_angles: np.ndarray) -> np.ndarray:
-        """Public converter used by visualization and training pipelines."""
-        return Human36mDataView._angles_sequence_to_xyz(seq_angles)
+        """Compact-17 raw_angles → Z-up millimetre xyz via canonical H36M FK."""
+        from kinematics.h36m_fk import angles_sequence_to_xyz as _fk
 
-    @staticmethod
-    def _euler_xyz_to_matrix(angles_deg: np.ndarray) -> np.ndarray:
-        ax, ay, az = np.deg2rad(angles_deg.astype(np.float64))
-        cx, sx = math.cos(ax), math.sin(ax)
-        cy, sy = math.cos(ay), math.sin(ay)
-        cz, sz = math.cos(az), math.sin(az)
-        rx = np.array([[1, 0, 0], [0, cx, -sx], [0, sx, cx]], dtype=np.float64)
-        ry = np.array([[cy, 0, sy], [0, 1, 0], [-sy, 0, cy]], dtype=np.float64)
-        rz = np.array([[cz, -sz, 0], [sz, cz, 0], [0, 0, 1]], dtype=np.float64)
-        return rz @ ry @ rx
-
-    @staticmethod
-    def _angles_sequence_to_xyz(seq_angles: np.ndarray) -> np.ndarray:
-        """
-        Convert [T, 17, 3] raw angle-like representation to approximate XYZ joints
-        using a fixed kinematic tree and forward-kinematics style accumulation.
-        """
-        t, j, c = seq_angles.shape
-        if j < 17 or c != 3:
-            raise ValueError(f"Expected raw angles shape [T,17,3], got {seq_angles.shape}")
-
-        # Parent map aligned with reference topology.
-        parent = {
-            0: -1,
-            7: 0,
-            8: 7,
-            9: 8,
-            10: 9,
-            11: 8,
-            12: 11,
-            13: 12,
-            14: 8,
-            15: 14,
-            16: 15,
-            4: 0,
-            5: 4,
-            6: 5,
-            1: 0,
-            2: 1,
-            3: 2,
-        }
-        order = [0, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 4, 5, 6, 1, 2, 3]
-
-        # Canonical bone directions and lengths (approximate Human3.6M proportions).
-        # Vectors are defined in each joint's local coordinate frame.
-        bone_vec = {
-            (0, 7): np.array([0.0, 0.0, 1.0]),
-            (7, 8): np.array([0.0, 0.0, 1.0]),
-            (8, 9): np.array([0.0, 0.0, 1.0]),
-            (9, 10): np.array([0.0, 0.0, 1.0]),
-            (8, 11): np.array([1.0, 0.0, 0.0]),
-            (11, 12): np.array([1.0, 0.0, -0.3]),
-            (12, 13): np.array([1.0, 0.0, -0.2]),
-            (8, 14): np.array([-1.0, 0.0, 0.0]),
-            (14, 15): np.array([-1.0, 0.0, -0.3]),
-            (15, 16): np.array([-1.0, 0.0, -0.2]),
-            (0, 4): np.array([0.45, 0.0, -1.0]),
-            (4, 5): np.array([0.0, 0.0, -1.0]),
-            (5, 6): np.array([0.0, 0.0, -1.0]),
-            (0, 1): np.array([-0.45, 0.0, -1.0]),
-            (1, 2): np.array([0.0, 0.0, -1.0]),
-            (2, 3): np.array([0.0, 0.0, -1.0]),
-        }
-        bone_len = {
-            (0, 7): 120.0,
-            (7, 8): 110.0,
-            (8, 9): 80.0,
-            (9, 10): 80.0,
-            (8, 11): 120.0,
-            (11, 12): 130.0,
-            (12, 13): 120.0,
-            (8, 14): 120.0,
-            (14, 15): 130.0,
-            (15, 16): 120.0,
-            (0, 4): 95.0,
-            (4, 5): 210.0,
-            (5, 6): 210.0,
-            (0, 1): 95.0,
-            (1, 2): 210.0,
-            (2, 3): 210.0,
-        }
-
-        xyz = np.zeros((t, 17, 3), dtype=np.float32)
-        for ti in range(t):
-            angles = seq_angles[ti]
-            pos = np.zeros((17, 3), dtype=np.float64)
-            rot = [np.eye(3, dtype=np.float64) for _ in range(17)]
-
-            # Root uses translation-like component from raw data.
-            pos[0] = angles[0]
-            rot[0] = Human36mDataView._euler_xyz_to_matrix(angles[0] * 0.0)
-
-            for node in order[1:]:
-                p = parent[node]
-                local_r = Human36mDataView._euler_xyz_to_matrix(angles[node])
-                rot[node] = rot[p] @ local_r
-                edge = (p, node)
-                direction = bone_vec[edge] / (np.linalg.norm(bone_vec[edge]) + 1e-8)
-                # Standard FK recursion: translate by parent orientation, then update local rotation.
-                offset = rot[p] @ (direction * bone_len[edge])
-                pos[node] = pos[p] + offset
-
-            xyz[ti] = pos.astype(np.float32)
-        return xyz
+        return _fk(seq_angles)
 
     @staticmethod
     def _resample_to_length(sequence: np.ndarray, target_len: int) -> np.ndarray:
